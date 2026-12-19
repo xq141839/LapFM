@@ -48,14 +48,25 @@ The json structure is as follows.
      }
 
 ## 🎪Quickstart
-* Train the Co-Seg++ with the parent categories:
-```python
-python train_parent.py --sam_pretrain pretrain/$SAM2 CHECKPOINT$
+* Train the LapFM with the parent and child categories:
+```bash
+# Stage 1: parent branches (P1-P3)
+python train_parent.py --seg_channel 1 --include_pseudo --seed 0
+
+# Stage 2: child concepts (code ids), trained sequentially from the previous checkpoint
+python train_child.py --seg_channel 1 --seg_cls 9 --seg_dataset 9 \
+    --parent_checkpoint checkpoints/parent/lapfm_parent_p1_best.pth --include_pseudo --seed 0
 ```
 
 ## 📜Citation
 If you find this work helpful for your project, please consider citing the following paper:
 ```
+@article{xu2025lapfm,
+  title={Lapfm: A laparoscopic segmentation foundation model via hierarchical concept evolving pre-training},
+  author={Xu, Qing and Yuan, Kun and Luo, Yuxiang and Zhai, Yuhao and Duan, Wenting and Navab, Nassir and Chen, Zhen},
+  journal={arXiv preprint arXiv:2512.08439},
+  year={2025}
+}
 ```
 
 ## Acknowledgements
