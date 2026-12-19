@@ -1,22 +1,103 @@
+"""LapFM (UniLapSeg): Laparoscopic Segmentation Foundation Model via Hierarchical Concept Evolving Learning.
+
+Wraps the SAM2 Hiera-L backbone equipped with concept-specific adapters, parent-specific
+feature enhancement, two-level conditional mask decoding, and Dice confidence tokens.
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
 import torch
 import torch.nn as nn
-import numpy as np
 import torch.nn.functional as F
-import cv2
+
 from sam2.modeling.sam2_base import SAM2Base
-from sam2.modeling.position_encoding import PositionEmbeddingSine
 from sam2.utils.transforms import SAM2Transforms
-from typing import List, Tuple, Type, Optional
-import os
-from tqdm import tqdm
-from functools import partial
+
+# Canonical LCH (L=2) taxonomy on LapBench-114K.
+# Code-side indices are kept unchanged for checkpoint compatibility (adapter tags ``train_c{k}_``).
+LCH_PARENTS: Dict[int, str] = {
+    1: "Anatomy",
+    2: "Tissue",
+    3: "Instrument",
+}
+
+# Mapping from parent branch id -> list of (code_concept_id, dataset_channel_value, concept_name)
+LCH_CHILDREN: Dict[int, List[Tuple[int, int, str]]] = {
+    1: [
+        (1, 1, "Liver"),
+        (2, 2, "Gallbladder"),
+        (3, 3, "Pancreas"),
+        (4, 4, "Spleen"),
+        (5, 5, "Stomach"),
+        (6, 6, "Small Intestine"),
+        (7, 7, "Artery"),
+        (8, 8, "Vein"),
+        (9, 9, "Uterus"),
+        (10, 10, "Gastrointestinal Tract"),
+        (11, 11, "Abdominal Wall"),
+    ],
+    2: [
+        (12, 1, "Fat"),
+        (13, 2, "Blood"),
+    ],
+    3: [
+        (14, 1, "Grasper"),
+        (15, 2, "Hook"),
+        (16, 3, "Scissor"),
+        (17, 4, "Irrigator"),
+        (18, 5, "Bipolar"),
+        (19, 6, "Specimen Bag"),
+        (20, 7, "Clipper"),
+    ],
+}
+
+# Code concept id -> concept id used in the manuscript (C1..C20 in Tables 2-6 and Table 9).
+PAPER_CONCEPT_ID: Dict[int, int] = {
+    1: 6,    # Liver
+    2: 4,    # Gallbladder
+    3: 5,    # Pancreas
+    4: 3,    # Spleen
+    5: 11,   # Stomach
+    6: 1,    # Small Intestine
+    7: 8,    # Artery
+    8: 9,    # Vein
+    9: 2,    # Uterus
+    10: 7,   # Gastrointestinal Tract
+    11: 10,  # Abdominal Wall
+    12: 13,  # Fat
+    13: 12,  # Blood
+    14: 16,  # Grasper
+    15: 19,  # Hook
+    16: 17,  # Scissor
+    17: 20,  # Irrigator
+    18: 14,  # Bipolar
+    19: 18,  # Specimen Bag
+    20: 15,  # Clipper
+}
+CODE_CONCEPT_ID: Dict[int, int] = {v: k for k, v in PAPER_CONCEPT_ID.items()}
+CONCEPT_NAME: Dict[int, str] = {g: name for children in LCH_CHILDREN.values() for g, _, name in children}
 
 
-class LapFM(nn.Module):
-    def __init__(self, sam_model = SAM2Base, dim=24, img_size=1024):
-        super(LapFM, self).__init__()
+def concept_tag(p_cls: int, code_c: int) -> str:
+    """Return the manuscript tag of a node, e.g. ``P1`` for a parent or ``C2 (Uterus)`` for a child."""
+    if code_c == 0:
+        return f"P{p_cls}"
+    return f"C{PAPER_CONCEPT_ID[code_c]}"
 
-        self.device = "cuda"
+
+def concept_label(p_cls: int, code_c: int) -> str:
+    if code_c == 0:
+        return f"P{p_cls} ({LCH_PARENTS[p_cls]})"
+    return f"C{PAPER_CONCEPT_ID[code_c]} ({CONCEPT_NAME[code_c]})"
+
+
+class UniLapSeg(nn.Module):
+    """LapFM model (class name ``UniLapSeg`` preserved for checkpoint state_dict compatibility)."""
+
+    def __init__(self, sam_model: SAM2Base, dim: int = 24, img_size: int = 1024):
+        super().__init__()
+        self.img_size = img_size
         self._transforms = SAM2Transforms(
             resolution=img_size,
             mask_threshold=0.0,
@@ -32,33 +113,32 @@ class LapFM(nn.Module):
         ]
 
     def _prep_prompts(
-        self, point_coords, point_labels, box, mask_logits, normalize_coords, img_idx=-1
+        self,
+        point_coords: Optional[torch.Tensor],
+        point_labels: Optional[torch.Tensor],
+        box: Optional[torch.Tensor],
+        mask_logits: Optional[torch.Tensor],
+        normalize_coords: bool,
+        device: torch.device,
     ):
-
         unnorm_coords, labels, unnorm_box, mask_input = None, None, None, None
         if point_coords is not None:
-            assert (
-                point_labels is not None
-            ), "point_labels must be supplied if point_coords is supplied."
-            point_coords = torch.as_tensor(
-                point_coords, dtype=torch.float, device=self.device
-            )
+            assert point_labels is not None, "point_labels must be supplied if point_coords is supplied."
+            point_coords = torch.as_tensor(point_coords, dtype=torch.float, device=device)
             unnorm_coords = self._transforms.transform_coords(
-                point_coords, normalize=normalize_coords, orig_hw=(1024, 1024) # fixed
+                point_coords, normalize=normalize_coords, orig_hw=(self.img_size, self.img_size)
             )
-            labels = torch.as_tensor(point_labels, dtype=torch.int, device=self.device)
-            if len(unnorm_coords.shape) == 2:
+            labels = torch.as_tensor(point_labels, dtype=torch.int, device=device)
+            if unnorm_coords.ndim == 2:
                 unnorm_coords, labels = unnorm_coords[None, ...], labels[None, ...]
         if box is not None:
-            box = torch.as_tensor(box, dtype=torch.float, device=self.device)
+            box = torch.as_tensor(box, dtype=torch.float, device=device)
             unnorm_box = self._transforms.transform_boxes(
-                box, normalize=normalize_coords, orig_hw=(1024, 1024)
-            )  # Bx2x2
-        if mask_logits is not None:
-            mask_input = torch.as_tensor(
-                mask_logits, dtype=torch.float, device=self.device
+                box, normalize=normalize_coords, orig_hw=(self.img_size, self.img_size)
             )
-            if len(mask_input.shape) == 3:
+        if mask_logits is not None:
+            mask_input = torch.as_tensor(mask_logits, dtype=torch.float, device=device)
+            if mask_input.ndim == 3:
                 mask_input = mask_input[None, :, :, :]
         return mask_input, unnorm_coords, labels, unnorm_box
 
@@ -68,69 +148,21 @@ class LapFM(nn.Module):
         point_labels: Optional[torch.Tensor],
         boxes: Optional[torch.Tensor] = None,
         mask_input: Optional[torch.Tensor] = None,
-        multimask_output: bool = True,
-        return_logits: bool = False,
+        multimask_output: bool = False,
         return_ori_size: bool = True,
         img_idx: int = -1,
         p_cls: int = 0,
         c_cls: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Predict masks for the given input prompts, using the currently set image.
-        Input prompts are batched torch tensors and are expected to already be
-        transformed to the input frame using SAM2Transforms.
-
-        Arguments:
-          point_coords (torch.Tensor or None): A BxNx2 array of point prompts to the
-            model. Each point is in (X,Y) in pixels.
-          point_labels (torch.Tensor or None): A BxN array of labels for the
-            point prompts. 1 indicates a foreground point and 0 indicates a
-            background point.
-          boxes (np.ndarray or None): A Bx4 array given a box prompt to the
-            model, in XYXY format.
-          mask_input (np.ndarray): A low resolution mask input to the model, typically
-            coming from a previous prediction iteration. Has form Bx1xHxW, where
-            for SAM, H=W=256. Masks returned by a previous iteration of the
-            predict method do not need further transformation.
-          multimask_output (bool): If true, the model will return three masks.
-            For ambiguous input prompts (such as a single click), this will often
-            produce better masks than a single prediction. If only a single
-            mask is needed, the model's predicted quality score can be used
-            to select the best mask. For non-ambiguous prompts, such as multiple
-            input prompts, multimask_output=False can give better results.
-          return_logits (bool): If true, returns un-thresholded masks logits
-            instead of a binary mask.
-
-        Returns:
-          (torch.Tensor): The output masks in BxCxHxW format, where C is the
-            number of masks, and (H, W) is the original image size.
-          (torch.Tensor): An array of shape BxC containing the model's
-            predictions for the quality of each mask.
-          (torch.Tensor): An array of shape BxCxHxW, where C is the number
-            of masks and H=W=256. These low res logits can be passed to
-            a subsequent iteration as mask input.
-        """
-        # if not self._is_image_set:
-        #     raise RuntimeError(
-        #         "An image must be set with .set_image(...) before mask prediction."
-        #     )
-
-        if point_coords is not None:
-            concat_points = (point_coords, point_labels)
-        else:
-            concat_points = None
-
-        # Embed prompts
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        concat_points = (point_coords, point_labels) if point_coords is not None else None
         if boxes is not None:
             box_coords = boxes.reshape(-1, 2, 2)
-            box_labels = torch.tensor([[2, 3]], dtype=torch.int, device=boxes.device)
-            box_labels = box_labels.repeat(boxes.size(0), 1)
-            # we merge "boxes" and "points" into a single "concat_points" input (where
-            # boxes are added at the beginning) to sam_prompt_encoder
+            box_labels = torch.tensor([[2, 3]], dtype=torch.int, device=boxes.device).repeat(boxes.size(0), 1)
             if concat_points is not None:
-                concat_coords = torch.cat([box_coords, concat_points[0]], dim=1)
-                concat_labels = torch.cat([box_labels, concat_points[1]], dim=1)
-                concat_points = (concat_coords, concat_labels)
+                concat_points = (
+                    torch.cat([box_coords, concat_points[0]], dim=1),
+                    torch.cat([box_labels, concat_points[1]], dim=1),
+                )
             else:
                 concat_points = (box_coords, box_labels)
 
@@ -142,15 +174,11 @@ class LapFM(nn.Module):
             c_cls=c_cls,
         )
 
-        # Predict masks
-        batched_mode = (
-            concat_points is not None and concat_points[0].shape[0] > 1
-        )  # multi object prediction
+        batched_mode = concat_points is not None and concat_points[0].shape[0] > 1
         high_res_features = [
-            feat_level[img_idx].unsqueeze(0)
-            for feat_level in self._features["high_res_feats"]
+            feat_level[img_idx].unsqueeze(0) for feat_level in self._features["high_res_feats"]
         ]
-        low_res_masks, iou_pred, cosist = self.model.sam_mask_decoder(
+        low_res_masks, conf_pred = self.model.sam_mask_decoder(
             image_embeddings=self._features["image_embed"][img_idx].unsqueeze(0),
             image_pe=self.model.sam_prompt_encoder.get_dense_pe(),
             sparse_prompt_embeddings=sparse_embeddings,
@@ -163,116 +191,94 @@ class LapFM(nn.Module):
         )
 
         if return_ori_size:
-            masks = F.interpolate(low_res_masks, (1024, 1024), mode="bilinear", align_corners=False)
+            masks = F.interpolate(
+                low_res_masks, (self.img_size, self.img_size), mode="bilinear", align_corners=False
+            )
         else:
             masks = low_res_masks
-        return masks, iou_pred, cosist
+        return masks, conf_pred
 
+    def forward(
+        self,
+        x: torch.Tensor,
+        p_cls: int = 1,
+        c_cls: int = 0,
+        return_parent: bool = False,
+    ):
+        """Forward pass for either a parent node (``c_cls == 0``) or a child node (``c_cls > 0``).
 
+        Args:
+            x: Input RGB batch of shape ``(B, 3, 1024, 1024)``.
+            p_cls: Parent concept branch ID (1: Anatomy, 2: Tissue, 3: Instrument).
+            c_cls: Child concept ID (0 for parent-only decoding; 1..20 for child decoding).
+            return_parent: If True and ``c_cls != 0``, also returns upsampled parent mask logits
+                ``(B, 1, 1024, 1024)`` for computing the hierarchical consistency loss (Eq. 8).
 
-  
-    def forward(self, x, p_cls=1, c_cls=1):
-
+        Returns:
+            ``(masks, conf_scores)`` by default, or ``(masks, conf_scores, parent_masks)`` when
+            ``return_parent=True`` and ``c_cls != 0``.
+        """
         batch_size = x.shape[0]
-
         backbone_out = self.model.forward_image(x, p_cls=p_cls, c_cls=c_cls)
-
         _, vision_feats, _, _ = self.model._prepare_backbone_features(backbone_out)
-
         vision_feats[-1] = vision_feats[-1] + self.model.no_mem_embed
-        
 
         feats = [
             feat.permute(1, 2, 0).view(batch_size, -1, *feat_size)
             for feat, feat_size in zip(vision_feats[::-1], self._bb_feat_sizes[::-1])
         ][::-1]
-
         self._features = {"image_embed": feats[-1], "high_res_feats": feats[:-1]}
 
-        num_images = len(self._features["image_embed"])
-        all_ious = []
-        outputs_mask = []
-        p_kl = []
-        c_kl = []
-        normalize_coords = True
-        return_logits = False
-        multimask_output = False
-        for img_idx in range(num_images):
-            # Transform input prompts
-            point_coords = None
-            point_labels = None
-            box = None
-            mask_input = None
+        outputs_mask, all_confs, parent_masks_out = [], [], []
+        for img_idx in range(batch_size):
             mask_input, unnorm_coords, labels, unnorm_box = self._prep_prompts(
-                point_coords,
-                point_labels,
-                box,
+                None, None, None, None, normalize_coords=True, device=x.device
+            )
+
+            parent_masks_low, parent_conf = self._predict(
+                unnorm_coords,
+                labels,
+                unnorm_box,
                 mask_input,
-                normalize_coords,
+                multimask_output=False,
+                return_ori_size=(c_cls == 0),
                 img_idx=img_idx,
+                p_cls=p_cls,
+                c_cls=0,
             )
 
             if c_cls != 0:
-                masks, iou_pred, _ = self._predict(
+                child_masks, child_conf = self._predict(
                     unnorm_coords,
                     labels,
                     unnorm_box,
-                    mask_input,
-                    multimask_output,
-                    return_logits=return_logits,
-                    return_ori_size = False,
-                    img_idx=img_idx,
-                    p_cls=p_cls,
-                    c_cls=0,
-                )
-            else:
-                masks, iou_pred, p_spital = self._predict(
-                    unnorm_coords,
-                    labels,
-                    unnorm_box,
-                    mask_input,
-                    multimask_output,
-                    return_logits=return_logits,
-                    return_ori_size = True,
-                    img_idx=img_idx,
-                    p_cls=p_cls,
-                    c_cls=0,
-                )
-
-            if c_cls != 0:
-                masks_final, iou_pred_final, c_spital = self._predict(
-                    unnorm_coords,
-                    labels,
-                    unnorm_box,
-                    masks,
-                    multimask_output,
-                    return_logits=return_logits,
+                    parent_masks_low,
+                    multimask_output=False,
+                    return_ori_size=True,
                     img_idx=img_idx,
                     p_cls=0,
                     c_cls=c_cls,
                 )
-
-                outputs_mask.append(masks_final.squeeze(0))
-                all_ious.append(iou_pred_final.squeeze(0))
-                p_kl.append(p_spital.squeeze(0))
-                c_kl.append(c_spital.squeeze(0))
-                
+                outputs_mask.append(child_masks.squeeze(0))
+                all_confs.append(child_conf.squeeze(0))
+                if return_parent:
+                    pm_up = F.interpolate(
+                        parent_masks_low,
+                        (self.img_size, self.img_size),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    parent_masks_out.append(pm_up.squeeze(0))
             else:
+                outputs_mask.append(parent_masks_low.squeeze(0))
+                all_confs.append(parent_conf.squeeze(0))
 
-                outputs_mask.append(masks.squeeze(0))
-                all_ious.append(iou_pred.squeeze(0))
-
-        if c_cls != 0:
-            return torch.stack(outputs_mask, dim=0), torch.stack(all_ious, dim=0), torch.stack(p_kl, dim=0), torch.stack(c_kl, dim=0)
-        else:
-            return torch.stack(outputs_mask, dim=0), torch.stack(all_ious, dim=0)
-
-
+        masks_t = torch.stack(outputs_mask, dim=0)
+        confs_t = torch.stack(all_confs, dim=0)
+        if return_parent and c_cls != 0:
+            return masks_t, confs_t, torch.stack(parent_masks_out, dim=0)
+        return masks_t, confs_t
 
 
-
-
-
-
-
-
+# Public alias matching the manuscript name
+LapFM = UniLapSeg
