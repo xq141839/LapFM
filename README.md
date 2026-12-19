@@ -14,7 +14,7 @@
 ```bash
 git clone https://github.com/xq141839/LapFM.git
 cd LapFM
-conda create -f LapFM.yaml
+conda create -f environment.yml
 ```
 
 **Key requirements**: Cuda 12.2+, PyTorch 2.4+
