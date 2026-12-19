@@ -1,38 +1,25 @@
+"""Loss functions and evaluation helpers for LapFM:
+  - DiceEval: differentiable soft Dice score used as ground-truth target for the Dice confidence head (Eq. 9).
+  - HierarchicalConsistencyLoss: L_HC between parent predictions and the pixel-wise union of
+    child predictions (Eq. 8), with an optional containment formulation.
+  - LapFMLoss: combined objective L_seg + lambda_conf * L_conf + lambda_1 * L_HC (Eq. 10).
+"""
 from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Sequence
-from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.modules.loss import _Loss
-
-from monai.losses.focal_loss import FocalLoss
-from monai.losses.spatial_mask import MaskedLoss
+from monai.losses import DiceCELoss
 from monai.networks import one_hot
-from monai.utils import DiceCEReduction, LossReduction, Weight, look_up_option, pytorch_after
-from typing import List, Tuple
+from monai.utils import LossReduction
+from torch.nn.modules.loss import _Loss
 
 
 class DiceEval(_Loss):
-    """
-    Compute average Dice loss between two tensors. It can support both multi-classes and multi-labels tasks.
-    The data `input` (BNHW[D] where N is number of classes) is compared with ground truth `target` (BNHW[D]).
-
-    Note that axis N of `input` is expected to be logits or probabilities for each class, if passing logits as input,
-    must set `sigmoid=True` or `softmax=True`, or specifying `other_act`. And the same axis of `target`
-    can be 1 or N (one-hot format).
-
-    The `smooth_nr` and `smooth_dr` parameters are values added to the intersection and union components of
-    the inter-over-union calculation to smooth results respectively, these values should be small.
-
-    The original paper: Milletari, F. et. al. (2016) V-Net: Fully Convolutional Neural Networks forVolumetric
-    Medical Image Segmentation, 3DV, 2016.
-
-    """
+    """Per-sample soft Dice score (returns values in [0, 1] for Eq. 9 confidence MSE supervision)."""
 
     def __init__(
         self,
@@ -43,54 +30,17 @@ class DiceEval(_Loss):
         other_act: Callable | None = None,
         squared_pred: bool = False,
         jaccard: bool = False,
-        reduction: LossReduction | str = LossReduction.MEAN,
+        reduction: LossReduction | str = LossReduction.NONE,
         smooth_nr: float = 1e-5,
         smooth_dr: float = 1e-5,
         batch: bool = False,
         weight: Sequence[float] | float | int | torch.Tensor | None = None,
     ) -> None:
-        """
-        Args:
-            include_background: if False, channel index 0 (background category) is excluded from the calculation.
-                if the non-background segmentations are small compared to the total image size they can get overwhelmed
-                by the signal from the background so excluding it in such cases helps convergence.
-            to_onehot_y: whether to convert the ``target`` into the one-hot format,
-                using the number of classes inferred from `input` (``input.shape[1]``). Defaults to False.
-            sigmoid: if True, apply a sigmoid function to the prediction.
-            softmax: if True, apply a softmax function to the prediction.
-            other_act: callable function to execute other activation layers, Defaults to ``None``. for example:
-                ``other_act = torch.tanh``.
-            squared_pred: use squared versions of targets and predictions in the denominator or not.
-            jaccard: compute Jaccard Index (soft IoU) instead of dice or not.
-            reduction: {``"none"``, ``"mean"``, ``"sum"``}
-                Specifies the reduction to apply to the output. Defaults to ``"mean"``.
-
-                - ``"none"``: no reduction will be applied.
-                - ``"mean"``: the sum of the output will be divided by the number of elements in the output.
-                - ``"sum"``: the output will be summed.
-
-            smooth_nr: a small constant added to the numerator to avoid zero.
-            smooth_dr: a small constant added to the denominator to avoid nan.
-            batch: whether to sum the intersection and union areas over the batch dimension before the dividing.
-                Defaults to False, a Dice loss value is computed independently from each item in the batch
-                before any `reduction`.
-            weight: weights to apply to the voxels of each class. If None no weights are applied.
-                The input can be a single value (same weight for all classes), a sequence of values (the length
-                of the sequence should be the same as the number of classes. If not ``include_background``,
-                the number of classes should not include the background category class 0).
-                The value/values should be no less than 0. Defaults to None.
-
-        Raises:
-            TypeError: When ``other_act`` is not an ``Optional[Callable]``.
-            ValueError: When more than 1 of [``sigmoid=True``, ``softmax=True``, ``other_act is not None``].
-                Incompatible values.
-
-        """
         super().__init__(reduction=LossReduction(reduction).value)
         if other_act is not None and not callable(other_act):
             raise TypeError(f"other_act must be None or callable but is {type(other_act).__name__}.")
         if int(sigmoid) + int(softmax) + int(other_act is not None) > 1:
-            raise ValueError("Incompatible values: more than 1 of [sigmoid=True, softmax=True, other_act is not None].")
+            raise ValueError("At most one of sigmoid, softmax, or other_act can be specified.")
         self.include_background = include_background
         self.to_onehot_y = to_onehot_y
         self.sigmoid = sigmoid
@@ -106,66 +56,27 @@ class DiceEval(_Loss):
         self.class_weight: None | torch.Tensor
 
     def forward(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            input: the shape should be BNH[WD], where N is the number of classes.
-            target: the shape should be BNH[WD] or B1H[WD], where N is the number of classes.
-
-        Raises:
-            AssertionError: When input and target (after one hot transform if set)
-                have different shapes.
-            ValueError: When ``self.reduction`` is not one of ["mean", "sum", "none"].
-
-        Example:
-            >>> from monai.losses.dice import *  # NOQA
-            >>> import torch
-            >>> from monai.losses.dice import DiceLoss
-            >>> B, C, H, W = 7, 5, 3, 2
-            >>> input = torch.rand(B, C, H, W)
-            >>> target_idx = torch.randint(low=0, high=C - 1, size=(B, H, W)).long()
-            >>> target = one_hot(target_idx[:, None, ...], num_classes=C)
-            >>> self = DiceLoss(reduction='none')
-            >>> loss = self(input, target)
-            >>> assert np.broadcast_shapes(loss.shape, input.shape) == input.shape
-        """
         if self.sigmoid:
             input = torch.sigmoid(input)
-
         n_pred_ch = input.shape[1]
         if self.softmax:
-            if n_pred_ch == 1:
-                warnings.warn("single channel prediction, `softmax=True` ignored.")
-            else:
+            if n_pred_ch > 1:
                 input = torch.softmax(input, 1)
-
         if self.other_act is not None:
             input = self.other_act(input)
-
-        if self.to_onehot_y:
-            if n_pred_ch == 1:
-                warnings.warn("single channel prediction, `to_onehot_y=True` ignored.")
-            else:
-                target = one_hot(target, num_classes=n_pred_ch)
-
-        if not self.include_background:
-            if n_pred_ch == 1:
-                warnings.warn("single channel prediction, `include_background=False` ignored.")
-            else:
-                # if skipping background, removing first channel
-                target = target[:, 1:]
-                input = input[:, 1:]
-
+        if self.to_onehot_y and n_pred_ch > 1:
+            target = one_hot(target, num_classes=n_pred_ch)
+        if not self.include_background and n_pred_ch > 1:
+            target = target[:, 1:]
+            input = input[:, 1:]
         if target.shape != input.shape:
-            raise AssertionError(f"ground truth has different shape ({target.shape}) from input ({input.shape})")
+            raise AssertionError(f"Target shape {target.shape} != input shape {input.shape}")
 
-        # reducing only spatial dimensions (not batch nor channels)
-        reduce_axis: list[int] = torch.arange(2, len(input.shape)).tolist()
+        reduce_axis = torch.arange(2, len(input.shape)).tolist()
         if self.batch:
-            # reducing spatial dimensions and batch
             reduce_axis = [0] + reduce_axis
 
         intersection = torch.sum(target * input, dim=reduce_axis)
-
         if self.squared_pred:
             ground_o = torch.sum(target**2, dim=reduce_axis)
             pred_o = torch.sum(input**2, dim=reduce_axis)
@@ -174,162 +85,134 @@ class DiceEval(_Loss):
             pred_o = torch.sum(input, dim=reduce_axis)
 
         denominator = ground_o + pred_o
-
         if self.jaccard:
             denominator = 2.0 * (denominator - intersection)
 
-        f: torch.Tensor =  (2.0 * intersection + self.smooth_nr) / (denominator + self.smooth_dr)
-
-        # num_of_classes = target.shape[1]
-        # if self.class_weight is not None and num_of_classes != 1:
-        #     # make sure the lengths of weights are equal to the number of classes
-        #     if self.class_weight.ndim == 0:
-        #         self.class_weight = torch.as_tensor([self.class_weight] * num_of_classes)
-        #     else:
-        #         if self.class_weight.shape[0] != num_of_classes:
-        #             raise ValueError(
-        #                 """the length of the `weight` sequence should be the same as the number of classes.
-        #                 If `include_background=False`, the weight should not include
-        #                 the background category class 0."""
-        #             )
-        #     if self.class_weight.min() < 0:
-        #         raise ValueError("the value/values of the `weight` should be no less than 0.")
-        #     # apply class_weight to loss
-        #     f = f * self.class_weight.to(f)
-
-        # if self.reduction == LossReduction.MEAN.value:
-        #     f = torch.mean(f)  # the batch and channel average
-        # elif self.reduction == LossReduction.SUM.value:
-        #     f = torch.sum(f)  # sum over the batch and channel dims
-        # elif self.reduction == LossReduction.NONE.value:
-        #     # If we are not computing voxelwise loss components at least
-        #     # make sure a none reduction maintains a broadcastable shape
-        #     broadcast_shape = list(f.shape[0:2]) + [1] * (len(input.shape) - 2)
-        #     f = f.view(broadcast_shape)
-        # else:
-        #     raise ValueError(f'Unsupported reduction: {self.reduction}, available options are ["mean", "sum", "none"].')
-
-        return f
+        dice = (2.0 * intersection + self.smooth_nr) / (denominator + self.smooth_dr)
+        return dice
 
 
-class MSELossMaps(_Loss):
-    """Calculate mean squared error loss for combined horizontal and vertical maps of segmentation tasks."""
+class HierarchicalConsistencyLoss(nn.Module):
+    """Hierarchical consistency loss L_HC between a parent node i and its child concepts C(i).
 
-    def __init__(self) -> None:
-        super().__init__(size_average=None, reduce=None, reduction="mean")
+    Two modes are provided:
 
-    def forward(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Loss calculation
+    ``mode="paper"`` (Eq. 8 of the manuscript)::
 
-        Args:
-            input (torch.Tensor): Prediction of combined horizontal and vertical maps
-                with shape (N, 2, H, W), channel 0 is vertical and channel 1 is horizontal
-            target (torch.Tensor): Ground truth of combined horizontal and vertical maps
-                with shape (N, 2, H, W), channel 0 is vertical and channel 1 is horizontal
+        L_HC = E_{u ~ y_i^l} [ log y_i^l(u) - log max_{j in C(i)} y_j^{l+1}(u) ]
 
-        Returns:
-            torch.Tensor: Mean squared error per pixel with shape (N, 2, H, W), grad_fn=SubBackward0
+    The expectation over pixels u is weighted by the parent probability y_i^l(u), and the
+    pixel-wise maximum over children gives the union of child predictions. The parent
+    prediction serves as the reference (stop-gradient), so the term encourages the union of
+    child predictions to cover the parent region. During per-child training, the predictions
+    of the sibling concepts can be passed as ``sibling_probs`` to form the full union.
 
-        """
-        # reshape
-        loss = input - target
-        loss = (loss * loss).mean()
-        return loss
+    ``mode="containment"`` (preliminary formulation, kept for reference)::
 
+        single child:  L_HC = mean_u ReLU(y_child(u) - y_parent(u))^2
+        multi child:   L_HC = mean_u (y_parent(u) - max_j y_j(u))^2
+    """
 
-class MSGELossMaps(_Loss):
-    def __init__(self) -> None:
-        super().__init__(size_average=None, reduce=None, reduction="mean")
-
-    def get_sobel_kernel(
-        self, size: int, device: str
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Get sobel kernel with a given size.
-
-        Args:
-            size (int): Kernel site
-            device (str): Cuda device
-
-        Returns:
-            Tuple[torch.Tensor, torch.Tensor]: Horizontal and vertical sobel kernel, each with shape (size, size)
-        """
-        assert size % 2 == 1, "Must be odd, get size=%d" % size
-
-        h_range = torch.arange(
-            -size // 2 + 1,
-            size // 2 + 1,
-            dtype=torch.float32,
-            device=device,
-            requires_grad=False,
-        )
-        v_range = torch.arange(
-            -size // 2 + 1,
-            size // 2 + 1,
-            dtype=torch.float32,
-            device=device,
-            requires_grad=False,
-        )
-        h, v = torch.meshgrid(h_range, v_range, indexing="ij")
-        kernel_h = h / (h * h + v * v + 1.0e-15)
-        kernel_v = v / (h * h + v * v + 1.0e-15)
-        return kernel_h, kernel_v
-
-    def get_gradient_hv(self, hv: torch.Tensor, device: str) -> torch.Tensor:
-        """For calculating gradient of horizontal and vertical prediction map
-
-
-        Args:
-            hv (torch.Tensor): horizontal and vertical map
-            device (str): CUDA device
-
-        Returns:
-            torch.Tensor: Gradient with same shape as input
-        """
-        kernel_h, kernel_v = self.get_sobel_kernel(5, device=device)
-        kernel_h = kernel_h.view(1, 1, 5, 5)  # constant
-        kernel_v = kernel_v.view(1, 1, 5, 5)  # constant
-
-        h_ch = hv[..., 0].unsqueeze(1)  # Nx1xHxW
-        v_ch = hv[..., 1].unsqueeze(1)  # Nx1xHxW
-
-        # can only apply in NCHW mode
-        h_dh_ch = F.conv2d(h_ch, kernel_h, padding=2)
-        v_dv_ch = F.conv2d(v_ch, kernel_v, padding=2)
-        dhv = torch.cat([h_dh_ch, v_dv_ch], dim=1)
-        dhv = dhv.permute(0, 2, 3, 1).contiguous()  # to NHWC
-        return dhv
+    def __init__(self, mode: str = "paper", eps: float = 1e-6):
+        super().__init__()
+        if mode not in ("paper", "containment"):
+            raise ValueError(f"Unknown L_HC mode: {mode}")
+        self.mode = mode
+        self.eps = eps
 
     def forward(
         self,
-        input: torch.Tensor,
-        target: torch.Tensor,
-        focus: torch.Tensor,
-        device: str,
+        child_logits: torch.Tensor,
+        parent_logits_or_mask: torch.Tensor,
+        parent_is_logits: bool = True,
+        multi_child: bool = False,
+        sibling_probs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """MSGE (Gradient of MSE) loss
+        child_probs = torch.sigmoid(child_logits.float())
+        parent_probs = (
+            torch.sigmoid(parent_logits_or_mask.float())
+            if parent_is_logits
+            else parent_logits_or_mask.float().clamp(0.0, 1.0)
+        )
+        if parent_probs.shape[-2:] != child_probs.shape[-2:]:
+            parent_probs = F.interpolate(
+                parent_probs, size=child_probs.shape[-2:], mode="bilinear", align_corners=False
+            )
 
-        Args:
-            input (torch.Tensor): Input with shape (B, C, H, W)
-            target (torch.Tensor): Target with shape (B, C, H, W)
-            focus (torch.Tensor): Focus, type of masking (B, C, W, W)
-            device (str): CUDA device to work with.
+        if self.mode == "paper":
+            # Pixel-wise union of child predictions: max_{j in C(i)} y_j^{l+1}(u)
+            union = child_probs.max(dim=1, keepdim=True).values
+            if sibling_probs is not None:
+                sib = sibling_probs.float().detach()
+                if sib.shape[-2:] != union.shape[-2:]:
+                    sib = F.interpolate(sib, size=union.shape[-2:], mode="bilinear", align_corners=False)
+                union = torch.maximum(union, sib.max(dim=1, keepdim=True).values)
+            parent_ref = parent_probs.detach()
+            term = torch.log(parent_ref.clamp_min(self.eps)) - torch.log(union.clamp_min(self.eps))
+            weight = parent_ref
+            dims = tuple(range(1, term.ndim))
+            per_sample = (weight * term).sum(dim=dims) / weight.sum(dim=dims).clamp_min(self.eps)
+            return per_sample.mean()
 
-        Returns:
-            torch.Tensor: MSGE loss
-        """
-        input = input.permute(0, 2, 3, 1)
-        target = target.permute(0, 2, 3, 1)
-        focus = focus.permute(0, 2, 3, 1)
-        focus = focus[..., 0]
-
-        focus = (focus[..., None]).float()  # assume input NHW
-        focus = torch.cat([focus, focus], axis=-1).to(device)
-        true_grad = self.get_gradient_hv(target, device)
-        pred_grad = self.get_gradient_hv(input, device)
-        loss = pred_grad - true_grad
-        loss = focus * (loss * loss)
-        # artificial reduce_mean with focused region
-        loss = loss.sum() / (focus.sum() + 1.0e-8)
-        return loss
+        # Containment formulation
+        if multi_child or child_probs.shape[1] > 1:
+            child_union = child_probs.max(dim=1, keepdim=True).values
+            return F.mse_loss(child_union, parent_probs)
+        violation = F.relu(child_probs - parent_probs.detach())
+        return torch.mean(violation ** 2)
 
 
+class LapFMLoss(nn.Module):
+    """Combined LapFM training objective (Eq. 10 of the manuscript):
+
+        L_total = L_seg(pred_mask, gt_mask)
+                + lambda_conf * MSE(pred_conf, actual_dice)     [Eq. 9]
+                + lambda_1    * L_HC(pred_child, pred_parent)   [Eq. 8]
+    """
+
+    def __init__(self, lambda_1: float = 0.5, lambda_conf: float = 1.0, hc_mode: str = "paper"):
+        super().__init__()
+        self.lambda_1 = float(lambda_1)
+        self.lambda_conf = float(lambda_conf)
+        self.seg_loss = DiceCELoss(include_background=False, to_onehot_y=False, softmax=False, sigmoid=True)
+        self.dice_eval = DiceEval(include_background=False, to_onehot_y=False, softmax=False, sigmoid=True)
+        self.mse_loss = nn.MSELoss()
+        self.hc_loss = HierarchicalConsistencyLoss(mode=hc_mode)
+
+    def forward(
+        self,
+        pred_mask: torch.Tensor,
+        gt_mask: torch.Tensor,
+        pred_conf: torch.Tensor,
+        parent_ref: torch.Tensor | None = None,
+        parent_is_logits: bool = True,
+        multi_child: bool = False,
+        supervise_conf: bool = True,
+        sibling_probs: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        l_seg = self.seg_loss(pred_mask, gt_mask)
+        actual_dice = self.dice_eval(pred_mask.detach(), gt_mask)
+        if supervise_conf:
+            l_conf = self.mse_loss(pred_conf.float().view_as(actual_dice), actual_dice.float())
+        else:
+            l_conf = pred_mask.new_zeros(())
+
+        if parent_ref is not None and self.lambda_1 > 0.0:
+            l_hc = self.hc_loss(
+                pred_mask,
+                parent_ref,
+                parent_is_logits=parent_is_logits,
+                multi_child=multi_child,
+                sibling_probs=sibling_probs,
+            )
+        else:
+            l_hc = pred_mask.new_zeros(())
+
+        total = l_seg + self.lambda_conf * l_conf + self.lambda_1 * l_hc
+        return {
+            "total": total,
+            "seg": l_seg,
+            "conf": l_conf,
+            "hc": l_hc,
+            "dice": actual_dice.mean(),
+        }
